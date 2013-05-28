@@ -111,7 +111,8 @@ void OSAlarm::UpdateComputedTime(Timespec absoluteTime)
 }
 
 Timer::Timer(const char* name, bool expireOnExit, uint32_t concurency, bool preventReentrancy, uint32_t maxAlarms)
-    : expireOnExit(expireOnExit), timerThreads(concurency), isRunning(false), controllerIdx(0), OSTimer(this), maxAlarms(maxAlarms)
+    : nameStr(name), expireOnExit(expireOnExit), timerThreads(concurency), isRunning(false), controllerIdx(0),
+    preventReentrancy(preventReentrancy), OSTimer(this), maxAlarms(maxAlarms)
 {
 }
 
@@ -212,8 +213,10 @@ void Timer::TimerCallback(void* context)
 
     // Check if timer is still in the map
     if (alarmFound) {
-        // Mark ownership of the timer on this thread
-        _timerHasOwnership[timerThreadHandle] = true;
+        if (this->preventReentrancy) {
+            //Mark ownership of the reentrancy lock.
+            _reentrancyLockOwner = timerThreadHandle;
+        }
         // Increase the latch value for pending work
         alarm->_latch->Increment();
         // Ensure a single alarm can only be once in the map
@@ -232,24 +235,26 @@ void Timer::TimerCallback(void* context)
 
         // Decrement the latch value associated with this alarm (work complete)
         alarm->_latch->Decrement();
-
-        // If thread still owns the timer, release the reentrancy lock
-        if (_timerHasOwnership[timerThreadHandle]) {
-            reentrancyLock.Unlock();
-        }
-
         // Re-acquire the API lock
         lock.Lock();
-
-        // Make sure we don't grow the map unbounded
-        _timerHasOwnership.erase(timerThreadHandle);
+        // If thread still owns the reentrancyLock, release the reentrancy lock
+        if (_reentrancyLockOwner == timerThreadHandle) {
+            _reentrancyLockOwner = NULL;
+            // Release the API lock before releasing the reentrancy lock to avoid deadlock.
+            lock.Unlock();
+            reentrancyLock.Unlock();
+        } else {
+            // Release the API lock
+            lock.Unlock();
+        }
     } else {
+        // Release the API lock
+        lock.Unlock();
         // Release the reentrancy lock since no alarm was found after all
-        reentrancyLock.Unlock();
+        if (this->preventReentrancy) {
+            reentrancyLock.Unlock();
+        }
     }
-
-    // Release the API lock
-    lock.Unlock();
 }
 
 // Callback is executed when a timer has successfully been called or cancelled
@@ -328,10 +333,58 @@ QStatus Timer::AddAlarm(const Alarm& alarm)
     // Check if timer is running
     if (isRunning) {
         /* Don't allow an infinite number of alarms to exist on this timer */
-        while (maxAlarms && (alarms.size() >= maxAlarms)) {
+        while (maxAlarms && (alarms.size() >= maxAlarms) && isRunning) {
             lock.Unlock();
             qcc::Sleep(2);
             lock.Lock();
+        }
+        /* Ensure timer is still running */
+        if (isRunning) {
+            try {
+                // Create the TimeSpan
+                Windows::Foundation::TimeSpan ts = { alarm->computedTimeMillis * HUNDRED_NANOSECONDS_PER_MILLISECOND };
+
+                Alarm a = (Alarm)alarm;
+                // Create the timer
+                ThreadPoolTimer ^ tpt = ThreadPoolTimer::CreateTimer(ref new TimerElapsedHandler([&, a] (ThreadPoolTimer ^ timer) {
+                                                                                                     OSTimer::TimerCallback(timer, (Alarm)a);
+                                                                                                 }),
+                                                                     ts,
+                                                                     ref new TimerDestroyedHandler([&](ThreadPoolTimer ^ timer) {
+                                                                                                       OSTimer::TimerCleanupCallback(timer);
+                                                                                                   }));
+                a->_timer = tpt;
+                // Store the alarm associated with the new created timer
+                _timerMap[(void*)tpt] = a;
+                // Increment the outstanding timers
+                _timersCountdownLatch.Increment();
+                // Add the alarm to the list
+                alarms.insert(a);
+            } catch (...) {
+                status = ER_FAIL;
+            }
+        } else {
+            status = ER_TIMER_EXITING;
+        }
+    } else {
+        status = ER_TIMER_EXITING;
+    }
+    // Release the timer lock
+    lock.Unlock();
+    return status;
+}
+
+QStatus Timer::AddAlarmNonBlocking(const Alarm& alarm)
+{
+    QStatus status = ER_OK;
+    // Grab the timer lock
+    lock.Lock();
+    // Check if timer is running
+    if (isRunning) {
+        /* Don't allow an infinite number of alarms to exist on this timer */
+        if (maxAlarms && (alarms.size() >= maxAlarms)) {
+            lock.Unlock();
+            return ER_TIMER_FULL;
         }
         try {
             // Create the TimeSpan
@@ -357,8 +410,7 @@ QStatus Timer::AddAlarm(const Alarm& alarm)
             status = ER_FAIL;
         }
     } else {
-        // Just add to the alarms list
-        alarms.insert(alarm);
+        status = ER_TIMER_EXITING;
     }
     // Release the timer lock
     lock.Unlock();
@@ -509,14 +561,12 @@ void Timer::EnableReentrancy()
     // Grab the timer lock
     lock.Lock();
     // Check for thread handle in ownership map
-    if (_timerHasOwnership.find(timerThreadHandle) != _timerHasOwnership.end()) {
+    if (_reentrancyLockOwner == timerThreadHandle) {
         // Does thread own lock?
-        if (_timerHasOwnership[timerThreadHandle]) {
-            // Unlock the reentrant lock
-            reentrancyLock.Unlock();
-            // Mark thread as not owning the lock
-            _timerHasOwnership[timerThreadHandle] = false;
-        }
+        // Unlock the reentrant lock
+        reentrancyLock.Unlock();
+        // Mark thread as not owning the lock
+        _reentrancyLockOwner = NULL;
     } else {
         QCC_DbgPrintf(("Invalid call to Timer::EnableReentrancy from thread %s; only allowed from %s", Thread::GetThreadName(), nameStr.c_str()));
     }
@@ -531,9 +581,9 @@ bool Timer::ThreadHoldsLock()
     lock.Lock();
     bool retVal = false;
     // Does the thread own the lock?
-    if (_timerHasOwnership.find(timerThreadHandle) != _timerHasOwnership.end()) {
+    if (_reentrancyLockOwner == timerThreadHandle) {
         // Store ownership state
-        retVal = _timerHasOwnership[timerThreadHandle];
+        retVal = true;
     }
     // Release the timer lock
     lock.Unlock();
@@ -541,7 +591,7 @@ bool Timer::ThreadHoldsLock()
     return retVal;
 }
 
-OSTimer::OSTimer(qcc::Timer* timer) : _timer(timer), _stopTask(NULL)
+OSTimer::OSTimer(qcc::Timer* timer) : _timer(timer), _reentrancyLockOwner(NULL), _stopTask(NULL)
 {
 }
 
@@ -571,8 +621,10 @@ void OSTimer::StopInternal(bool timerExiting)
     // Grab the timer lock
     _timer->lock.Lock();
     // Iterate the alarms in timer
-    for (set<Alarm>::iterator it = _timer->alarms.begin(); it != _timer->alarms.end(); ++it) {
+    for (set<Alarm>::iterator it = _timer->alarms.begin(); it != _timer->alarms.end();) {
         const Alarm alarm = *it;
+        // *it may be removed by AlarmTriggered() callback, so increase it here
+        ++it;
         if (nullptr != alarm->_timer) {
             try {
                 // Cancel the timer
@@ -582,7 +634,7 @@ void OSTimer::StopInternal(bool timerExiting)
             }
         }
         // Check if notification should be sent
-        if (_timer->isRunning && timerExiting) {
+        if (_timer->expireOnExit && timerExiting) {
             // Execution here is a sequential flush to notify listeners of exit
             alarm->listener->AlarmTriggered(alarm, ER_TIMER_EXITING);
         }

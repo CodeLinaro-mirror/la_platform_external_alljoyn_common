@@ -1,4 +1,4 @@
-# Copyright 2010 - 2011, Qualcomm Innovation Center, Inc.
+# Copyright 2010 - 2013 Qualcomm Innovation Center, Inc.
 # 
 #    Licensed under the Apache License, Version 2.0 (the "License");
 #    you may not use this file except in compliance with the License.
@@ -28,9 +28,14 @@ if env['VARIANT'] == 'debug':
         env.PrependENVPath('PATH', env.get('BULLSEYE_BIN'))
         if (not(os.environ.has_key('COVFILE'))):
             print('Error: COVFILE environment variable must be set')
-            Exit()
+            if not GetOption('help'):
+                Exit()
         else:
             env.PrependENVPath('COVFILE', os.environ['COVFILE'])
+
+# Make alljoyn C++ dist a sub-directory of the alljoyn dist.
+env['CPP_DISTDIR'] = env['DISTDIR'] + '/cpp'
+env['CPP_TESTDIR'] = env['TESTDIR'] + '/cpp'
 
 # Platform specifics for common
 if env['OS_GROUP'] == 'windows':
@@ -44,7 +49,8 @@ if env['OS_GROUP'] == 'windows':
         if env['OS'] == 'winxp':
             # Must specify OPENSSL_BASE for winXP
             print 'Must specify OPENSSL_BASE when building for WindowsXP'
-            Exit()
+            if not GetOption('help'):
+                Exit()
         else:
             env.AppendUnique(LIBS = ['bcrypt', 'ncrypt', 'crypt32'])
             env['CRYPTO'] = 'cng'
@@ -59,7 +65,7 @@ elif env['OS_GROUP'] == 'winrt':
     print 'Using WINRT crypto libraries'
     env.AppendUnique(CFLAGS=['/D_WINRT_DLL'])
     env.AppendUnique(CXXFLAGS=['/D_WINRT_DLL'])	
-elif env['OS'] == 'linux':
+elif env['OS'] == 'linux' or env['OS'] == 'openwrt':
     env.AppendUnique(LIBS =['rt', 'stdc++', 'pthread', 'crypto', 'ssl'])
 elif env['OS'] == 'darwin':
     env.AppendUnique(LIBS =['stdc++', 'pthread', 'crypto', 'ssl'])
@@ -71,22 +77,24 @@ elif env['OS'] == 'darwin':
         if '' == env.subst('$OPENSSL_ROOT'):
             # Must specify OPENSSL_ROOT for darwin, arm
             print 'Must specify OPENSSL_ROOT when building for OS=darwin, CPU=arm'
-            Exit()
+            if not GetOption('help'):
+                Exit()
         env.Append(CPPPATH = ['$OPENSSL_ROOT/include'])
         env.Append(LIBPATH = ['$OPENSSL_ROOT/build/' + os.environ.get('CONFIGURATION') + '-' + os.environ.get('PLATFORM_NAME')])
 elif env['OS'] == 'android':
     env.AppendUnique(LIBS = ['m', 'c', 'stdc++', 'crypto', 'log', 'gcc', 'ssl'])
     if (env.subst('$ANDROID_NDK_VERSION') == '7' or
         env.subst('$ANDROID_NDK_VERSION') == '8' or
-        env.subst('$ANDROID_NDK_VERSION') == '8b'):
+        env.subst('$ANDROID_NDK_VERSION') == '8b' or
+        env.subst('$ANDROID_NDK_VERSION') == '8c' or
+        env.subst('$ANDROID_NDK_VERSION') == '8d'):
         env.AppendUnique(LIBS = ['gnustl_static'])
-elif env['OS'] == 'android_donut':
-    env.AppendUnique(LIBS = ['m', 'c', 'stdc++', 'crypto', 'log'])
 elif env['OS'] == 'maemo':
     pass
 else:
     print 'Unrecognized OS in common: ' + env.subst('$OS')
-    Exit()
+    if not GetOption('help'):
+        Exit()
 
 
 
@@ -98,15 +106,16 @@ env.VariantDir('$OBJDIR/os', 'os/${OS_GROUP}', duplicate = 0)
 env.VariantDir('$OBJDIR/crypto', 'crypto/${CRYPTO}', duplicate = 0)
 
 # Setup dependent include directories
-hdrs = { 'qcc': env.File(['inc/qcc/Log.h',
-                          'inc/qcc/ManagedObj.h',
-                          'inc/qcc/String.h',
-                          'inc/qcc/atomic.h',
-                          'inc/qcc/SocketWrapper.h',
-                          'inc/qcc/platform.h']),
-         'qcc/${OS_GROUP}': env.File(['inc/qcc/${OS_GROUP}/atomic.h',
-                                      'inc/qcc/${OS_GROUP}/platform_types.h',
-                                      'inc/qcc/${OS_GROUP}/unicode.h']) }
+if env['OS_GROUP'] == 'winrt':
+    hdrs = {}
+else:
+    hdrs = { 'qcc': env.File(['inc/qcc/Log.h',
+                              'inc/qcc/ManagedObj.h',
+                              'inc/qcc/String.h',
+                              'inc/qcc/atomic.h',
+                              'inc/qcc/platform.h']),
+             'qcc/${OS_GROUP}': env.File(['inc/qcc/${OS_GROUP}/atomic.h',
+                                          'inc/qcc/${OS_GROUP}/platform_types.h']) }
 
 if env['OS_GROUP'] == 'windows' or env['OS_GROUP'] == 'win8':
     hdrs['qcc/${OS_GROUP}'] += env.File(['inc/qcc/${OS_GROUP}/mapping.h'])

@@ -299,7 +299,7 @@ QStatus Event::Wait(Event& evt, uint32_t maxWaitMs)
 QStatus Event::Wait(const vector<Event*>& checkEvents, vector<Event*>& signaledEvents, uint32_t maxWaitMs)
 {
     static const timeval toZero = { 0, 0 };
-    const int MAX_HANDLES = 16;
+    const int MAX_HANDLES = 64;
 
     int numHandles = 0;
     HANDLE handles[MAX_HANDLES];
@@ -335,6 +335,16 @@ QStatus Event::Wait(const vector<Event*>& checkEvents, vector<Event*>& signaledE
             select(1, evt->eventType == IO_READ ? &fds : NULL, evt->eventType == IO_WRITE ? &fds : NULL, NULL, &toZero);
             if (FD_ISSET(evt->ioFd, &fds)) {
                 ::SetEvent(evt->ioHandle);
+            } else {
+                /*
+                 * FD_READ network event is level-triggered but not edge-triggered, This means that if the relevant network condition (data is available)
+                 * is still valid after the application calls recv(), the network event is recorded and the associated event object is set.
+                 * This expects the application routine to wait for the event object before it calls recv(). Unfortunately AllJoyn does not
+                 * behave in that way: it may try to pull data one byte at a time; it also does not wait on the event object until recv()
+                 * returns ER_WOULDBLOCK. This causes the problem that sometimes the event handle is signaled, but in fact the socket file
+                 * descriptor is not in signaled state (FD_READ).
+                 */
+                ::ResetEvent(evt->ioHandle);
             }
         }
     }

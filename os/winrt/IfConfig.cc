@@ -82,7 +82,7 @@ QStatus IfConfig(std::vector<IfConfigEntry>& entries)
                             break;
                         }
                         entry.m_name = strProfileName;
-                        entry.m_flags = IfConfigEntry::UP | IfConfigEntry::MULTICAST;
+                        entry.m_flags = IfConfigEntry::UP | IfConfigEntry::MULTICAST | IfConfigEntry::BROADCAST;
                         qcc::String strAddr = PlatformToMultibyteString(tempEntry->CanonicalName);
                         if (nullptr != tempEntry->CanonicalName && strAddr.empty()) {
                             status = ER_OUT_OF_MEMORY;
@@ -95,7 +95,7 @@ QStatus IfConfig(std::vector<IfConfigEntry>& entries)
                             entry.m_family = QCC_AF_INET;
                         }
                         entry.m_mtu = 1500;                         // ping -f -l 1472 tells me this size is ok
-                        entry.m_prefixlen = static_cast<uint32_t>(-1);
+                        entry.m_prefixlen = tempEntry->IPInformation->PrefixLength->Value;
                         entry.m_index = static_cast<uint32_t>(-1);
 
                         entries.push_back(entry);
